@@ -512,9 +512,12 @@ def configure_one(config: str, host: str, env: dict, ninja: Path) -> None:
     gn = SKIA / "bin" / ("gn.exe" if os.name == "nt" else "gn")
     run([gn, "gen", f"../{out}", f"--args={args}"], cwd=SKIA, env=env)
 
-    # Emit compile_commands.json (in the skia-world dir, as before).
+    # Emit compile_commands.json into the out dir itself, next to the target
+    # lists and libraries it describes (one compdb per configured config).
+    # The entries are self-contained — ninja -t compdb records an absolute
+    # "directory" per entry — so the file's own location doesn't matter.
     compdb = run([ninja, "-C", f"../{out}", "-t", "compdb"], cwd=SKIA, env=env, capture=True)
-    (WORLD / "compile_commands.json").write_text(compdb)
+    (out_dir / "compile_commands.json").write_text(compdb)
 
     # Collect every static-lib target, dedupe, and record them.
     targets = run(
