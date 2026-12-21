@@ -1,9 +1,23 @@
 #!/usr/bin/env python3
 """Build Skia (static libraries) for the host platform.
 
-Usage:
-    python3 build.py release
-    python3 build.py debug
+Two stages, selected by the first CLI parameter:
+
+    python3 build.py configure [release|debug]   # both, if none is given
+    python3 build.py build release
+    python3 build.py build debug
+
+  configure: prepare everything, no compilation — fetch the build tools
+             (gn, ninja), sync the submodules (git-sync-deps), apply the
+             source patches, `gn gen` the ninja build, and record the
+             static-lib targets (lib_targets*.txt in the out dir).
+             Idempotent; CMake runs it at configure time.
+  build:     ninja the static libraries (.a / .lib) of one configured
+             configuration. Incremental. CMake runs it at build time as a
+             custom command whose OUTPUTs are the libraries themselves, so
+             it runs whenever any of them is missing. After changing the
+             Skia sources or the GN args, delete the out dir (or run
+             `build.py build` directly) to force a rebuild.
 
 The host OS (Linux, macOS or Windows) is detected automatically and the
 matching GN args are used:
@@ -12,13 +26,15 @@ matching GN args are used:
     Windows: GL via ANGLE (statically linked, DirectX11 backend) — bundled
              freetype/harfbuzz/icu/webp/zlib (there is no prefix/ tree)
 
-This replaces build-linux.{debug,release}.sh + build-linux.sh. The whole
-orchestration is done in Python (no shell, and no grep/sort/cat — the target
-filtering is a regex); the fetched tools (gn, ninja) and the Skia fetch
-scripts are still launched as subprocesses.
+The whole orchestration is done in Python (no shell, and no grep/sort/cat —
+the target filtering is a regex); the fetched tools (gn, ninja) and the
+Skia fetch scripts are still launched as subprocesses.
 
-The output goes to out/static-{debug,release}, which is the default SKIA_OUT_DIR
-of the repo's CMakeLists.txt, so a plain `cmake -S . -B build` picks it up.
+The output goes to out/static-{debug,release}, which is the default
+SKIA_OUT_DIR of the repo's CMakeLists.txt. The link line CMake generates at
+configure time is derived from the configure stage's target list
+(lib_targets_nodupes.txt): the libraries themselves only exist after the
+build stage, so the out dir cannot be globbed at configure time.
 """
 from __future__ import annotations
 
@@ -35,9 +51,14 @@ from pathlib import Path
 WORLD = Path(__file__).resolve().parent
 SKIA = WORLD / "skia"
 
-# Static-lib targets to build, straight from `ninja -t targets all`. This is
-# the Python equivalent of the original `grep -o "lib[a-z]*\.a"`.
-LIB_TARGET_RE = re.compile(r"lib[a-z]*\.a")
+# Static-lib targets to build and link, straight from `ninja -t targets all`.
+# The character class must include digits and underscores: Skia's archive names
+# use them (libskunicode_icu.a, libjpeg12.a, libfreetype2.a, ...), and the link
+# needs every one of them. The old `lib[a-z]*\.a` grep silently dropped the
+# underscore/digit libs, so libskshaper.a's references to SkUnicodes::ICU::Make()
+# (in libskunicode_icu.a) and SkUnicode::convertUtf8ToUtf16 (libskunicode_core.a)
+# went unresolved at link time. Verified to match exactly the alink targets.
+LIB_TARGET_RE = re.compile(r"lib[a-z0-9_]*\.a")
 
 # Windows: every static archive target, not just lib*.lib (ANGLE's are
 # translator.lib, preprocessor.lib, ...), minus the *.dll.lib import
@@ -455,12 +476,131 @@ def run(cmd, cwd: Path, env: dict, capture: bool = False):
     return None
 
 
-def main() -> int:
-    if len(sys.argv) != 2 or sys.argv[1] not in ("release", "debug"):
-        print("usage: python3 build.py <release|debug>", file=sys.stderr)
-        return 2
+def prepare_tools(env: dict) -> Path:
+    """Fetch the build tools (once per run) and return the ninja to use.
 
-    config = sys.argv[1]
+    The fetch scripts run from inside skia/, like the original build. The
+    Windows source patches come after the dep sync, which can reset the
+    checkouts.
+    """
+    run([sys.executable, "bin/fetch-gn"], cwd=SKIA, env=env)
+    run([sys.executable, "tools/git-sync-deps"], cwd=SKIA, env=env)
+    run([sys.executable, "bin/fetch-ninja"], cwd=SKIA, env=env)
+    if os.name == "nt":
+        patch_skia_build()
+        patch_angle_sources()
+    return find_ninja()
+
+
+def configure_one(config: str, host: str, env: dict, ninja: Path) -> None:
+    """Configure one configuration: `gn gen` the ninja build and record the
+    static-lib targets — no compilation.
+
+    The target lists are the configure stage's contract with CMake: the
+    build stage and CMake's configure-time link list are both derived from
+    them (the libraries themselves only exist after the build stage, so the
+    out dir cannot be globbed at configure time).
+    """
+    out = f"out/static-{config}"
+    out_dir = WORLD / out
+    out_dir.mkdir(parents=True, exist_ok=True)  # mkdir -p ${OUT}
+    args = gn_args(host, official=(config == "release"))
+
+    print(f"== Skia configure: host={host}  config={config}  out={out} ==")
+
+    # Generate the ninja build.
+    gn = SKIA / "bin" / ("gn.exe" if os.name == "nt" else "gn")
+    run([gn, "gen", f"../{out}", f"--args={args}"], cwd=SKIA, env=env)
+
+    # Emit compile_commands.json (in the skia-world dir, as before).
+    compdb = run([ninja, "-C", f"../{out}", "-t", "compdb"], cwd=SKIA, env=env, capture=True)
+    (WORLD / "compile_commands.json").write_text(compdb)
+
+    # Collect every static-lib target, dedupe, and record them.
+    targets = run(
+        [ninja, "-C", f"../{out}", "-t", "targets", "all"],
+        cwd=SKIA,
+        env=env,
+        capture=True,
+    )
+    if os.name == "nt":
+        # Every *.lib target except the *.dll.lib import libs of shared DLLs.
+        libs = [
+            n[2:] if n.startswith("./") else n
+            for m in WIN_LIB_RE.finditer(targets)
+            for n in [m.group(1)]
+            if not n.endswith(".dll.lib")
+        ]
+    else:
+        libs = LIB_TARGET_RE.findall(targets)
+    (out_dir / "lib_targets.txt").write_text("".join(t + "\n" for t in libs))
+    unique = sorted(set(libs))
+    (out_dir / "lib_targets_nodupes.txt").write_text("".join(t + "\n" for t in unique))
+    if not unique:
+        print(
+            "warning: no static-lib targets matched; the build stage will fall "
+            "back to the default ninja target",
+            file=sys.stderr,
+        )
+    print(f"== configured {out} ==")
+
+
+def build_one(config: str, env: dict, ninja: Path) -> None:
+    """Build stage: ninja the static libraries (.a / .lib) of one configured
+    configuration. Incremental — every run only does what is out of date."""
+    out = f"out/static-{config}"
+    out_dir = WORLD / out
+
+    print(f"== Skia build: config={config}  out={out} ==")
+
+    list_path = out_dir / "lib_targets_nodupes.txt"
+    if not list_path.is_file():
+        print(
+            f"error: {out} is not configured — run `python3 build.py configure "
+            f"{config}` first (CMake does this automatically at configure "
+            "time).",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    libs = [
+        line.strip()
+        for line in list_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if not libs:
+        print(
+            "warning: the target list is empty; falling back to the default "
+            "ninja target",
+            file=sys.stderr,
+        )
+    run([ninja, "-C", f"../{out}"] + libs, cwd=SKIA, env=env)
+    print(f"== done: {out_dir} ==")
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if not argv or argv[0] not in ("configure", "build"):
+        print(
+            "usage: python3 build.py configure [release|debug]\n"
+            "       python3 build.py build release|debug",
+            file=sys.stderr,
+        )
+        return 2
+    stage = argv[0]
+
+    if stage == "configure":
+        configs = argv[1:]
+        if any(c not in ("release", "debug") for c in configs):
+            print("usage: python3 build.py configure [release|debug]", file=sys.stderr)
+            return 2
+        # No config given: configure both, as separate out dirs.
+        configs = configs or ["release", "debug"]
+    else:
+        configs = argv[1:]
+        if len(configs) != 1 or configs[0] not in ("release", "debug"):
+            print("usage: python3 build.py build release|debug", file=sys.stderr)
+            return 2
+
     host = platform.system()  # "Linux" | "Darwin" | "Windows"
     if host not in ("Linux", "Darwin", "Windows"):
         print(
@@ -474,67 +614,22 @@ def main() -> int:
         print(f"error: Skia checkout not found at {SKIA}", file=sys.stderr)
         return 2
 
-    out = f"out/static-{config}"
-    out_dir = WORLD / out
-    args = gn_args(host, official=(config == "release"))
-    env = prepare_env()  # fail early (with the fix) if TLS can't be verified
-    win = host == "Windows"
-
-    print(f"== Skia build: host={host}  config={config}  out={out} ==")
-
-    out_dir.mkdir(parents=True, exist_ok=True)  # mkdir -p ${OUT}
-
-    # Fetch the build tools (run from inside skia/, like the original script).
-    run([sys.executable, "bin/fetch-gn"], cwd=SKIA, env=env)
-    run([sys.executable, "tools/git-sync-deps"], cwd=SKIA, env=env)
-    run([sys.executable, "bin/fetch-ninja"], cwd=SKIA, env=env)
-    ninja = find_ninja()
-
-    # Static ANGLE on Windows: patch Skia's root BUILD.gn and the ANGLE
-    # source (both idempotent) — after the dep sync, which can reset the
-    # checkouts.
-    if win:
-        patch_skia_build()
-        patch_angle_sources()
-
-    # Generate the ninja build.
-    gn = SKIA / "bin" / ("gn.exe" if os.name == "nt" else "gn")
-    run([gn, "gen", f"../{out}", f"--args={args}"], cwd=SKIA, env=env)
-
-    # Emit compile_commands.json (in the skia-world dir, as before).
-    compdb = run([ninja, "-C", f"../{out}", "-t", "compdb"], cwd=SKIA, env=env, capture=True)
-    (WORLD / "compile_commands.json").write_text(compdb)
-
-    # Collect every static-lib target, dedupe, and build exactly those.
-    targets = run(
-        [ninja, "-C", f"../{out}", "-t", "targets", "all"],
-        cwd=SKIA,
-        env=env,
-        capture=True,
-    )
-    if win:
-        # Every *.lib target except the *.dll.lib import libs of shared DLLs.
-        libs = [
-            n[2:] if n.startswith("./") else n
-            for m in WIN_LIB_RE.finditer(targets)
-            for n in [m.group(1)]
-            if not n.endswith(".dll.lib")
-        ]
+    if stage == "configure":
+        # Only the configure stage fetches from the network (gn/ninja,
+        # git-sync-deps), so only it needs a verifiable TLS setup — fail
+        # early, with the fix, if it can't.
+        env = prepare_env()
+        ninja = prepare_tools(env)
+        for config in configs:
+            configure_one(config, host, env, ninja)
     else:
-        libs = LIB_TARGET_RE.findall(targets)
-    (out_dir / "lib_targets.txt").write_text("".join(t + "\n" for t in libs))
-    unique = sorted(set(libs))
-    (out_dir / "lib_targets_nodupes.txt").write_text("".join(t + "\n" for t in unique))
-
-    if not unique:
-        print(
-            "warning: no static-lib targets matched; falling back to the default "
-            "ninja target",
-            file=sys.stderr,
-        )
-    run([ninja, "-C", f"../{out}"] + unique, cwd=SKIA, env=env)
-
-    print(f"== done: {out_dir} ==")
+        # The build stage is purely local: ninja compiles the already-fetched
+        # sources and never touches the network, so it does not run the CA
+        # check — a plain environment copy is all it needs.
+        env = os.environ.copy()
+        ninja = find_ninja()
+        for config in configs:
+            build_one(config, env, ninja)
     return 0
 
 
