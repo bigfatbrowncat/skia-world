@@ -3,9 +3,9 @@
 
 Two stages, selected by the first CLI parameter:
 
-    python3 build.py configure [release|debug]   # both, if none is given
-    python3 build.py build release
-    python3 build.py build debug
+    python3 build.py configure [release|debug] [--backend=gles|vulkan]
+    python3 build.py build release [--backend=gles|vulkan]
+    python3 build.py build debug [--backend=gles|vulkan]
 
   configure: prepare everything, no compilation — fetch the build tools
              (gn, ninja), sync the submodules (git-sync-deps), apply the
@@ -19,9 +19,19 @@ Two stages, selected by the first CLI parameter:
              Skia sources or the GN args, delete the out dir (or run
              `build.py build` directly) to force a rebuild.
 
+--backend selects the GPU backend of the build (Linux only; the default is
+vulkan):
+    vulkan: skia_use_vulkan=true (headless Vulkan) — the default, out dir
+            out/static-{debug,release}
+    gles:   skia_use_gl=true skia_use_egl=true — GLES through the system
+            EGL/Mesa stack, out dir out/static-{debug,release}-gles
+On macOS (Metal) and Windows (GL via ANGLE) the backend is fixed by the
+platform and the option is ignored.
+
 The host OS (Linux, macOS or Windows) is detected automatically and the
 matching GN args are used:
-    Linux  : Vulkan (headless) — bundled freetype/harfbuzz/icu/webp
+    Linux  : Vulkan (headless) or GLES (system EGL) per --backend —
+             bundled freetype/harfbuzz/icu/webp
     macOS  : Metal   — bundled freetype/harfbuzz/icu/webp
     Windows: GL via ANGLE (statically linked, DirectX11 backend) — bundled
              freetype/harfbuzz/icu/webp/zlib (there is no prefix/ tree)
@@ -30,7 +40,8 @@ The whole orchestration is done in Python (no shell, and no grep/sort/cat —
 the target filtering is a regex); the fetched tools (gn, ninja) and the
 Skia fetch scripts are still launched as subprocesses.
 
-The output goes to out/static-{debug,release}, which is the default
+The output goes to out/static-{debug,release} (or
+out/static-{debug,release}-gles with --backend=gles), which is the default
 SKIA_OUT_DIR of the repo's CMakeLists.txt. The link line CMake generates at
 configure time is derived from the configure stage's target list
 (lib_targets_nodupes.txt): the libraries themselves only exist after the
@@ -51,6 +62,18 @@ from pathlib import Path
 WORLD = Path(__file__).resolve().parent
 SKIA = WORLD / "skia"
 
+# GPU backend selection (--backend=...), Linux only. Vulkan keeps the
+# historical out dir names; gles gets a suffix so the two builds of the same
+# configuration never share an out dir (their GN args differ).
+BACKENDS = ("gles", "vulkan")
+DEFAULT_BACKEND = "vulkan"
+
+
+def out_rel_dir(config: str, backend: str) -> str:
+    """Out dir (relative to WORLD) for one configuration + backend."""
+    suffix = "" if backend == DEFAULT_BACKEND else f"-{backend}"
+    return f"out/static-{config}{suffix}"
+
 # Static-lib targets to build and link, straight from `ninja -t targets all`.
 # The character class must include digits and underscores: Skia's archive names
 # use them (libskunicode_icu.a, libjpeg12.a, libfreetype2.a, ...), and the link
@@ -70,20 +93,30 @@ LIB_TARGET_RE = re.compile(r"lib[a-z0-9_]*\.a")
 WIN_LIB_RE = re.compile(r"(?m)^([^\s:]+\.lib):")
 
 
-def gn_args(host: str, official: bool) -> str:
-    """GN args for this host + configuration, as a single `--args=` string.
+def gn_args(host: str, official: bool, backend: str = DEFAULT_BACKEND) -> str:
+    """GN args for this host + configuration + backend, as a single
+    `--args=` string.
 
     The base is shared; per host:
-      Linux   : headless Vulkan — byte-identical to the old build-linux.*.sh
-                `ARGS` value.
-      macOS   : Metal (skia_use_vulkan off, skia_use_metal on).
+      Linux   : headless Vulkan (backend=vulkan, the default) —
+                byte-identical to the old build-linux.*.sh `ARGS` value —
+                or GLES through the system EGL/Mesa stack (backend=gles:
+                skia_use_gl/egl on, Vulkan off).
+      macOS   : Metal (skia_use_vulkan off, skia_use_metal on); the backend
+                option is ignored.
       Windows : GL through ANGLE over the UI layer's D3D11 device
                 (skia_use_gl/egl/angle on, Vulkan off), bundled zlib (there
                 is no local prefix/ tree), and ANGLE's DirectX11 backend —
                 plus the ESSL/GLSL front end its shaders compile through
-                (angle_enable_gl) and no Null backend.
+                (angle_enable_gl) and no Null backend; the backend option
+                is ignored.
     """
     win = host == "Windows"
+    linux_gles = host == "Linux" and backend == "gles"
+    # EGL/GL: Windows always (ANGLE); Linux only for the GLES backend.
+    use_egl = win or linux_gles
+    use_gl = win or linux_gles
+    use_vulkan = host == "Linux" and backend == "vulkan"
     args = [
         f"is_official_build={'true' if official else 'false'}",
         "skia_enable_tools=false",
@@ -98,10 +131,10 @@ def gn_args(host: str, official: bool) -> str:
         f"skia_use_system_zlib={'false' if win else 'true'}",
         "skia_use_freetype=true",
         "skia_use_system_freetype2=false",
-        f"skia_use_egl={'true' if win else 'false'}",
-        f"skia_use_gl={'true' if win else 'false'}",
+        f"skia_use_egl={'true' if use_egl else 'false'}",
+        f"skia_use_gl={'true' if use_gl else 'false'}",
         f"skia_use_angle={'true' if win else 'false'}",
-        f"skia_use_vulkan={'true' if host == 'Linux' else 'false'}",
+        f"skia_use_vulkan={'true' if use_vulkan else 'false'}",
         "skia_use_x11=false",
         "skia_use_fontconfig=false",
         "skia_use_harfbuzz=true",
@@ -168,7 +201,8 @@ def prepare_env() -> dict:
 
     # The fix depends on the host: on macOS it is python.org's one-time
     # Install Certificates.command; elsewhere, point SSL_CERT_FILE at a
-    # system bundle if one can be found.
+    # system bundle if one can be found — and use it right away, so no
+    # manual export is needed.
     host = platform.system()
     version = "%d.%d" % sys.version_info[:2]
     if host == "Darwin":
@@ -191,6 +225,14 @@ def prepare_env() -> dict:
             if bundle
             else "export SSL_CERT_FILE=<your system CA bundle>"
         )
+        if bundle:
+            env["SSL_CERT_FILE"] = bundle
+            print(
+                f"note: Python has no CA bundle ({cafile} is missing); using "
+                f"the system one instead ({bundle}).\n"
+                f"      one-time fix: {fix}"
+            )
+            return env
     try:
         import certifi
     except ImportError:
@@ -492,7 +534,9 @@ def prepare_tools(env: dict) -> Path:
     return find_ninja()
 
 
-def configure_one(config: str, host: str, env: dict, ninja: Path) -> None:
+def configure_one(
+    config: str, host: str, env: dict, ninja: Path, backend: str = DEFAULT_BACKEND
+) -> None:
     """Configure one configuration: `gn gen` the ninja build and record the
     static-lib targets — no compilation.
 
@@ -501,12 +545,15 @@ def configure_one(config: str, host: str, env: dict, ninja: Path) -> None:
     them (the libraries themselves only exist after the build stage, so the
     out dir cannot be globbed at configure time).
     """
-    out = f"out/static-{config}"
+    out = out_rel_dir(config, backend)
     out_dir = WORLD / out
     out_dir.mkdir(parents=True, exist_ok=True)  # mkdir -p ${OUT}
-    args = gn_args(host, official=(config == "release"))
+    args = gn_args(host, official=(config == "release"), backend=backend)
 
-    print(f"== Skia configure: host={host}  config={config}  out={out} ==")
+    print(
+        f"== Skia configure: host={host}  config={config}  "
+        f"backend={backend}  out={out} =="
+    )
 
     # Generate the ninja build.
     gn = SKIA / "bin" / ("gn.exe" if os.name == "nt" else "gn")
@@ -548,20 +595,22 @@ def configure_one(config: str, host: str, env: dict, ninja: Path) -> None:
     print(f"== configured {out} ==")
 
 
-def build_one(config: str, env: dict, ninja: Path) -> None:
+def build_one(
+    config: str, env: dict, ninja: Path, backend: str = DEFAULT_BACKEND
+) -> None:
     """Build stage: ninja the static libraries (.a / .lib) of one configured
     configuration. Incremental — every run only does what is out of date."""
-    out = f"out/static-{config}"
+    out = out_rel_dir(config, backend)
     out_dir = WORLD / out
 
-    print(f"== Skia build: config={config}  out={out} ==")
+    print(f"== Skia build: config={config}  backend={backend}  out={out} ==")
 
     list_path = out_dir / "lib_targets_nodupes.txt"
     if not list_path.is_file():
         print(
             f"error: {out} is not configured — run `python3 build.py configure "
-            f"{config}` first (CMake does this automatically at configure "
-            "time).",
+            f"{config} --backend={backend}` first (CMake does this "
+            "automatically at configure time).",
             file=sys.stderr,
         )
         raise SystemExit(2)
@@ -580,28 +629,57 @@ def build_one(config: str, env: dict, ninja: Path) -> None:
     print(f"== done: {out_dir} ==")
 
 
+def parse_backend(args: list) -> tuple:
+    """Split the `--backend=gles|vulkan` option out of `args`; return
+    (remaining args, backend)."""
+    backend = DEFAULT_BACKEND
+    rest = []
+    for a in args:
+        if a.startswith("--backend="):
+            backend = a.split("=", 1)[1]
+            if backend not in BACKENDS:
+                print(
+                    f"error: unknown backend {backend!r} "
+                    f"(choose from {', '.join(BACKENDS)})",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+        else:
+            rest.append(a)
+    return rest, backend
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if not argv or argv[0] not in ("configure", "build"):
         print(
-            "usage: python3 build.py configure [release|debug]\n"
-            "       python3 build.py build release|debug",
+            "usage: python3 build.py configure [release|debug] [--backend=gles|vulkan]\n"
+            "       python3 build.py build release|debug [--backend=gles|vulkan]",
             file=sys.stderr,
         )
         return 2
     stage = argv[0]
+    args, backend = parse_backend(argv[1:])
 
     if stage == "configure":
-        configs = argv[1:]
+        configs = args
         if any(c not in ("release", "debug") for c in configs):
-            print("usage: python3 build.py configure [release|debug]", file=sys.stderr)
+            print(
+                "usage: python3 build.py configure [release|debug] "
+                "[--backend=gles|vulkan]",
+                file=sys.stderr,
+            )
             return 2
         # No config given: configure both, as separate out dirs.
         configs = configs or ["release", "debug"]
     else:
-        configs = argv[1:]
+        configs = args
         if len(configs) != 1 or configs[0] not in ("release", "debug"):
-            print("usage: python3 build.py build release|debug", file=sys.stderr)
+            print(
+                "usage: python3 build.py build release|debug "
+                "[--backend=gles|vulkan]",
+                file=sys.stderr,
+            )
             return 2
 
     host = platform.system()  # "Linux" | "Darwin" | "Windows"
@@ -612,6 +690,13 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+
+    if host != "Linux" and backend != DEFAULT_BACKEND:
+        print(
+            f"note: --backend={backend} has no effect on {host} "
+            "(the backend is fixed by the platform); using the default"
+        )
+        backend = DEFAULT_BACKEND
 
     if not SKIA.is_dir():
         print(f"error: Skia checkout not found at {SKIA}", file=sys.stderr)
@@ -624,7 +709,7 @@ def main() -> int:
         env = prepare_env()
         ninja = prepare_tools(env)
         for config in configs:
-            configure_one(config, host, env, ninja)
+            configure_one(config, host, env, ninja, backend)
     else:
         # The build stage is purely local: ninja compiles the already-fetched
         # sources and never touches the network, so it does not run the CA
@@ -632,7 +717,7 @@ def main() -> int:
         env = os.environ.copy()
         ninja = find_ninja()
         for config in configs:
-            build_one(config, env, ninja)
+            build_one(config, env, ninja, backend)
     return 0
 
 
