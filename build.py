@@ -3,9 +3,8 @@
 
 Two stages, selected by the first CLI parameter:
 
-    python3 build.py configure [release|debug] [--backend=gles|vulkan]
-    python3 build.py build release [--backend=gles|vulkan]
-    python3 build.py build debug [--backend=gles|vulkan]
+    python3 build.py configure [release|debug] [--backend=vulkan|gles|angle-dx11|metal]
+    python3 build.py build release|debug [--backend=vulkan|gles|angle-dx11|metal]
 
   configure: prepare everything, no compilation — fetch the build tools
              (gn, ninja), sync the submodules (git-sync-deps), apply the
@@ -19,14 +18,22 @@ Two stages, selected by the first CLI parameter:
              Skia sources or the GN args, delete the out dir (or run
              `build.py build` directly) to force a rebuild.
 
---backend selects the GPU backend of the build (Linux only; the default is
-vulkan):
-    vulkan: skia_use_vulkan=true (headless Vulkan) — the default, out dir
-            out/static-{debug,release}
-    gles:   skia_use_gl=true skia_use_egl=true — GLES through the system
-            EGL/Mesa stack, out dir out/static-{debug,release}-gles
-On macOS (Metal) and Windows (GL via ANGLE) the backend is fixed by the
-platform and the option is ignored.
+--backend selects the GPU backend of the build (each backend is only
+buildable on the platform the stack targets; the default is the platform's
+own):
+    vulkan:     Linux   skia_use_vulkan=true (headless Vulkan) — the
+                     default, out dir out/static-{debug,release}
+    gles:       Linux   skia_use_gl=true skia_use_egl=true — GLES through
+                     the system EGL/Mesa stack, out dir
+                     out/static-{debug,release}-gles
+    angle-dx11: Windows GL through ANGLE over the D3D11 device (skia_use_gl
+                     + skia_use_angle + angle_enable_d3d11) — the default
+                     (and only) backend on Windows, out dir
+                     out/static-{debug,release}
+    metal:      macOS   skia_use_metal=true — the default (and only) backend
+                     on macOS, out dir out/static-{debug,release}
+A non-default backend gets a -{backend} suffix on the out dir so two builds
+of the same configuration never share one (their GN args differ).
 
 The host OS (Linux, macOS or Windows) is detected automatically and the
 matching GN args are used:
@@ -41,9 +48,10 @@ the target filtering is a regex); the fetched tools (gn, ninja) and the
 Skia fetch scripts are still launched as subprocesses.
 
 The output goes to out/static-{debug,release} (or
-out/static-{debug,release}-gles with --backend=gles), which is the default
-SKIA_OUT_DIR of the repo's CMakeLists.txt. The link line CMake generates at
-configure time is derived from the configure stage's target list
+out/static-{debug,release}-<backend> with a non-default --backend), which is
+the default SKIA_OUT_DIR of the repo's CMakeLists.txt (it passes the same
+--backend through, so both sides agree on the out dir). The link line CMake
+generates at configure time is derived from the configure stage's target list
 (lib_targets_nodupes.txt): the libraries themselves only exist after the
 build stage, so the out dir cannot be globbed at configure time.
 """
@@ -62,16 +70,29 @@ from pathlib import Path
 WORLD = Path(__file__).resolve().parent
 SKIA = WORLD / "skia"
 
-# GPU backend selection (--backend=...), Linux only. Vulkan keeps the
-# historical out dir names; gles gets a suffix so the two builds of the same
+# GPU backend selection (--backend=...). Each backend selects one of Skia's
+# GPU stacks in the GN args below and is only buildable on the platform the
+# stack targets:
+#   vulkan     Linux    headless Vulkan — the default on Linux
+#   gles       Linux    GLES through the system EGL/Mesa stack
+#   angle-dx11 Windows  GL through ANGLE over the D3D11 device — the default
+#                        (and only) backend on Windows
+#   metal      macOS    Metal — the default (and only) backend on macOS
+# The platform's default backend keeps the historical out dir names; any
+# other backend gets a -{backend} suffix so the two builds of the same
 # configuration never share an out dir (their GN args differ).
-BACKENDS = ("gles", "vulkan")
-DEFAULT_BACKEND = "vulkan"
+BACKEND_HOSTS = {
+    "vulkan": "Linux",
+    "gles": "Linux",
+    "angle-dx11": "Windows",
+    "metal": "Darwin",
+}
+DEFAULT_BACKENDS = {"Linux": "vulkan", "Windows": "angle-dx11", "Darwin": "metal"}
 
 
-def out_rel_dir(config: str, backend: str) -> str:
+def out_rel_dir(config: str, backend: str, host: str) -> str:
     """Out dir (relative to WORLD) for one configuration + backend."""
-    suffix = "" if backend == DEFAULT_BACKEND else f"-{backend}"
+    suffix = "" if backend == DEFAULT_BACKENDS[host] else f"-{backend}"
     return f"out/static-{config}{suffix}"
 
 # Static-lib targets to build and link, straight from `ninja -t targets all`.
@@ -93,30 +114,33 @@ LIB_TARGET_RE = re.compile(r"lib[a-z0-9_]*\.a")
 WIN_LIB_RE = re.compile(r"(?m)^([^\s:]+\.lib):")
 
 
-def gn_args(host: str, official: bool, backend: str = DEFAULT_BACKEND) -> str:
+def gn_args(host: str, official: bool, backend: str) -> str:
     """GN args for this host + configuration + backend, as a single
     `--args=` string.
 
-    The base is shared; per host:
-      Linux   : headless Vulkan (backend=vulkan, the default) —
-                byte-identical to the old build-linux.*.sh `ARGS` value —
-                or GLES through the system EGL/Mesa stack (backend=gles:
-                skia_use_gl/egl on, Vulkan off).
-      macOS   : Metal (skia_use_vulkan off, skia_use_metal on); the backend
-                option is ignored.
-      Windows : GL through ANGLE over the UI layer's D3D11 device
-                (skia_use_gl/egl/angle on, Vulkan off), bundled zlib (there
-                is no local prefix/ tree), and ANGLE's DirectX11 backend —
-                plus the ESSL/GLSL front end its shaders compile through
-                (angle_enable_gl) and no Null backend; the backend option
-                is ignored.
+    The base is shared. The backend selects the GPU stack (exactly one):
+      vulkan     (Linux)    : headless Vulkan — byte-identical to the old
+                               build-linux.*.sh `ARGS` value
+      gles       (Linux)    : GLES through the system EGL/Mesa stack
+                               (skia_use_gl/egl on, Vulkan off)
+      angle-dx11 (Windows)  : GL through ANGLE over the UI layer's D3D11
+                               device (skia_use_gl/egl/angle on, Vulkan
+                               off) — plus ANGLE's DirectX11 backend and
+                               the ESSL/GLSL front end its shaders compile
+                               through (angle_enable_gl), and no Null
+                               backend
+      metal      (macOS)    : Metal
+    The host (platform) contributes the rest, independent of the backend:
+      Windows   : bundled zlib (there is no local prefix/ tree) and, for
+                  the debug build, the static DEBUG CRT (/MTd)
+      Linux/macOS: the system zlib from the local prefix/ tree + the prefix
+                  include dir
+    (The caller has validated that backend targets host — see main().)
     """
     win = host == "Windows"
-    linux_gles = host == "Linux" and backend == "gles"
-    # EGL/GL: Windows always (ANGLE); Linux only for the GLES backend.
-    use_egl = win or linux_gles
-    use_gl = win or linux_gles
-    use_vulkan = host == "Linux" and backend == "vulkan"
+    # The GL stack: the system EGL loader (Linux gles) or ANGLE (Windows
+    # angle-dx11).
+    use_gl = backend in ("gles", "angle-dx11")
     args = [
         f"is_official_build={'true' if official else 'false'}",
         "skia_enable_tools=false",
@@ -131,10 +155,13 @@ def gn_args(host: str, official: bool, backend: str = DEFAULT_BACKEND) -> str:
         f"skia_use_system_zlib={'false' if win else 'true'}",
         "skia_use_freetype=true",
         "skia_use_system_freetype2=false",
-        f"skia_use_egl={'true' if use_egl else 'false'}",
+        # The GPU stack: exactly one of GL (through the system EGL loader,
+        # or through ANGLE on Windows), Vulkan, Metal.
+        f"skia_use_egl={'true' if use_gl else 'false'}",
         f"skia_use_gl={'true' if use_gl else 'false'}",
-        f"skia_use_angle={'true' if win else 'false'}",
-        f"skia_use_vulkan={'true' if use_vulkan else 'false'}",
+        f"skia_use_angle={'true' if backend == 'angle-dx11' else 'false'}",
+        f"skia_use_vulkan={'true' if backend == 'vulkan' else 'false'}",
+        f"skia_use_metal={'true' if backend == 'metal' else 'false'}",
         "skia_use_x11=false",
         "skia_use_fontconfig=false",
         "skia_use_harfbuzz=true",
@@ -142,7 +169,7 @@ def gn_args(host: str, official: bool, backend: str = DEFAULT_BACKEND) -> str:
         "skia_use_icu=true",
         "skia_use_system_icu=false",
     ]
-    if win:
+    if backend == "angle-dx11":
         args += [
             "angle_enable_d3d11=true",
             # The D3D11 backend's shader input is ESSL — keep the GL
@@ -152,6 +179,7 @@ def gn_args(host: str, official: bool, backend: str = DEFAULT_BACKEND) -> str:
             # the mix would only add dead weight.
             "angle_enable_null=false",
         ]
+    if win:
         if not official:
             # <tetris> Static DEBUG CRT (/MTd) for the debug build. No GN
             # arg or ninja rule passes a CRT flag, so cl.exe's default wins
@@ -167,8 +195,6 @@ def gn_args(host: str, official: bool, backend: str = DEFAULT_BACKEND) -> str:
             # whole tree compiles with /MTd. The release build keeps the
             # toolchain default (no extra flags, no rebuild churn).
             args.append('extra_cflags=["/MTd"]')
-    if host == "Darwin":
-        args.append("skia_use_metal=true")
     if not win:
         args.append('extra_cflags=["-I../../../prefix/include"]')
     return " ".join(args)
@@ -535,7 +561,7 @@ def prepare_tools(env: dict) -> Path:
 
 
 def configure_one(
-    config: str, host: str, env: dict, ninja: Path, backend: str = DEFAULT_BACKEND
+    config: str, host: str, env: dict, ninja: Path, backend: str
 ) -> None:
     """Configure one configuration: `gn gen` the ninja build and record the
     static-lib targets — no compilation.
@@ -545,7 +571,7 @@ def configure_one(
     them (the libraries themselves only exist after the build stage, so the
     out dir cannot be globbed at configure time).
     """
-    out = out_rel_dir(config, backend)
+    out = out_rel_dir(config, backend, host)
     out_dir = WORLD / out
     out_dir.mkdir(parents=True, exist_ok=True)  # mkdir -p ${OUT}
     args = gn_args(host, official=(config == "release"), backend=backend)
@@ -595,12 +621,10 @@ def configure_one(
     print(f"== configured {out} ==")
 
 
-def build_one(
-    config: str, env: dict, ninja: Path, backend: str = DEFAULT_BACKEND
-) -> None:
+def build_one(config: str, env: dict, ninja: Path, host: str, backend: str) -> None:
     """Build stage: ninja the static libraries (.a / .lib) of one configured
     configuration. Incremental — every run only does what is out of date."""
-    out = out_rel_dir(config, backend)
+    out = out_rel_dir(config, backend, host)
     out_dir = WORLD / out
 
     print(f"== Skia build: config={config}  backend={backend}  out={out} ==")
@@ -630,17 +654,18 @@ def build_one(
 
 
 def parse_backend(args: list) -> tuple:
-    """Split the `--backend=gles|vulkan` option out of `args`; return
-    (remaining args, backend)."""
-    backend = DEFAULT_BACKEND
+    """Split the `--backend=vulkan|gles|angle-dx11|metal` option out of
+    `args`; return (remaining args, backend) — the backend is None when the
+    option is not present."""
+    backend = None
     rest = []
     for a in args:
         if a.startswith("--backend="):
             backend = a.split("=", 1)[1]
-            if backend not in BACKENDS:
+            if backend not in BACKEND_HOSTS:
                 print(
                     f"error: unknown backend {backend!r} "
-                    f"(choose from {', '.join(BACKENDS)})",
+                    f"(choose from {', '.join(BACKEND_HOSTS)})",
                     file=sys.stderr,
                 )
                 raise SystemExit(2)
@@ -653,8 +678,10 @@ def main() -> int:
     argv = sys.argv[1:]
     if not argv or argv[0] not in ("configure", "build"):
         print(
-            "usage: python3 build.py configure [release|debug] [--backend=gles|vulkan]\n"
-            "       python3 build.py build release|debug [--backend=gles|vulkan]",
+            "usage: python3 build.py configure [release|debug] "
+            "[--backend=vulkan|gles|angle-dx11|metal]\n"
+            "       python3 build.py build release|debug "
+            "[--backend=vulkan|gles|angle-dx11|metal]",
             file=sys.stderr,
         )
         return 2
@@ -666,7 +693,7 @@ def main() -> int:
         if any(c not in ("release", "debug") for c in configs):
             print(
                 "usage: python3 build.py configure [release|debug] "
-                "[--backend=gles|vulkan]",
+                "[--backend=vulkan|gles|angle-dx11|metal]",
                 file=sys.stderr,
             )
             return 2
@@ -677,7 +704,7 @@ def main() -> int:
         if len(configs) != 1 or configs[0] not in ("release", "debug"):
             print(
                 "usage: python3 build.py build release|debug "
-                "[--backend=gles|vulkan]",
+                "[--backend=vulkan|gles|angle-dx11|metal]",
                 file=sys.stderr,
             )
             return 2
@@ -691,12 +718,19 @@ def main() -> int:
         )
         return 2
 
-    if host != "Linux" and backend != DEFAULT_BACKEND:
+    # The backend defaults to the platform's own; an explicit --backend must
+    # target this platform (each backend is only buildable there).
+    if backend is None:
+        backend = DEFAULT_BACKENDS[host]
+    elif BACKEND_HOSTS[backend] != host:
         print(
-            f"note: --backend={backend} has no effect on {host} "
-            "(the backend is fixed by the platform); using the default"
+            f"error: --backend={backend} is a {BACKEND_HOSTS[backend]} backend; "
+            f"on {host} the available backends are "
+            + ", ".join(b for b, h in BACKEND_HOSTS.items() if h == host)
+            + f" (default {DEFAULT_BACKENDS[host]})",
+            file=sys.stderr,
         )
-        backend = DEFAULT_BACKEND
+        return 2
 
     if not SKIA.is_dir():
         print(f"error: Skia checkout not found at {SKIA}", file=sys.stderr)
@@ -717,7 +751,7 @@ def main() -> int:
         env = os.environ.copy()
         ninja = find_ninja()
         for config in configs:
-            build_one(config, env, ninja, backend)
+            build_one(config, env, ninja, host, backend)
     return 0
 
 
