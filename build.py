@@ -405,19 +405,32 @@ def patch_skia_build() -> None:
 #
 # MSVC 14.44 (VS 2022 17.14) rejects the conditional-operator idiom
 #
-#     return cond ? f() : ScopedContextRef();
+#     return cond ? f() : ScopedImageDestroy();
 #
-# when the result type is neither copyable nor movable. The Scoped* types
-# deriving from angle::NonCopyable (copy ctor deleted) and declaring their
-# own destructor have no implicit move ctor either; MSVC 14.44 now
-# references the deleted copy ctor and fails with C2280 — even though
-# C++17 guaranteed copy elision makes the idiom valid and clang / older
-# MSVC accept it. MSVC reports only the first such error per translation
-# unit, so all four NonCopyable sites in validationEGL.cpp are rewritten
-# (ScopedContextRef x2, ScopedImageDestroy, ScopedSyncDestroy) to the
-# early-return form the file already uses elsewhere
-# (GetThreadSafeDisplayIfValid & co). Semantically identical. The rest of
-# the file's Scoped* ternaries use movable types and compile fine.
+# (and the member-init form `m(cond ? f() : T())`) when the result type
+# has a deleted copy ctor and no move ctor: MSVC 14.44 references the
+# deleted copy ctor and fails with C2280 — even though C++17 guaranteed
+# copy elision makes the idiom valid and clang / older MSVC accept it
+# (verified with a minimal repro on MSVC 19.44, /std:c++17 and
+# /std:c++20 alike).
+#
+# In the current ANGLE revision the three *Destroy RAII guards are
+# exactly such types — ScopedImageDestroy, ScopedStreamDestroy,
+# ScopedSyncDestroy (angle::NonCopyable, own destructor, no move ctor) —
+# and each is used in one return-form ternary in validationEGL.cpp
+# (RemoveImageIfValid / RemoveStreamIfValid / RemoveSyncIfValid). All
+# three are rewritten to the early-return form the file already uses
+# elsewhere (GetThreadSafeDisplayIfValid & co). Semantically identical.
+#
+# The Scoped*Ref types (ScopedContextRef, ScopedSurfaceRef,
+# ScopedSurfaceLockAndRef, ScopedImageRef, ScopedSyncRef,
+# ScopedStreamRef) all declare move ctors upstream — several with the
+# comment "Needed by MSVC to initialize ScopedLabeledObjectRef::m...Ref
+# from a ?: expression" — so their ternaries compile as-is and are not
+# patched; that includes the ScopedLabeledObjectRef ctor's member
+# inits. (An earlier ANGLE revision carried a fourth patched site, a
+# standalone objectType-based ScopedContextRef helper; the ctor above
+# replaced it, and ScopedContextRef's move ctor covers the MSVC case.)
 #
 # Like the BUILD.gn patches above: idempotent per edit (an edit whose `new`
 # text is already present is skipped, so a partially patched file
@@ -433,30 +446,6 @@ ANGLE_SRC_REL = Path(
 # lines is part of the anchor.
 ANGLE_SRC_EDITS = [
     (
-        "    return ValidateDisplay(nullptr, display) "
-        "? display->getContextRef(contextID)\n" + " " * 45
-        + ": ScopedContextRef();\n",
-        "    if (!ValidateDisplay(nullptr, display))\n"
-        "    {\n"
-        "        return ScopedContextRef();\n"
-        "    }\n"
-        "\n"
-        "    return display->getContextRef(contextID);\n",
-    ),
-    (
-        "    return objectType == ObjectType::Context\n" + " " * 15
-        + "? GetContextRefIfValid(display, PackParam<gl::ContextID>(object))\n"
-        + " " * 15
-        + ": ScopedContextRef();\n",
-        "    if (objectType != ObjectType::Context)\n"
-        "    {\n"
-        "        return ScopedContextRef();\n"
-        "    }\n"
-        "\n"
-        "    return GetContextRefIfValid(display, "
-        "PackParam<gl::ContextID>(object));\n",
-    ),
-    (
         "    return ValidateDisplay(nullptr, display)\n" + " " * 15
         + "? ScopedImageDestroy(display, display->removeImage(imageID))\n"
         + " " * 15
@@ -467,6 +456,18 @@ ANGLE_SRC_EDITS = [
         "    }\n"
         "\n"
         "    return ScopedImageDestroy(display, display->removeImage(imageID));\n",
+    ),
+    (
+        "    return ValidateDisplay(nullptr, display)\n" + " " * 15
+        + "? ScopedStreamDestroy(display, display->removeStream(stream))\n"
+        + " " * 15
+        + ": ScopedStreamDestroy();\n",
+        "    if (!ValidateDisplay(nullptr, display))\n"
+        "    {\n"
+        "        return ScopedStreamDestroy();\n"
+        "    }\n"
+        "\n"
+        "    return ScopedStreamDestroy(display, display->removeStream(stream));\n",
     ),
     (
         "    return ValidateDisplay(nullptr, display)\n" + " " * 15
