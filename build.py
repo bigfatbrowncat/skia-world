@@ -582,9 +582,26 @@ def configure_one(
         f"backend={backend}  out={out} =="
     )
 
-    # Generate the ninja build.
+    # Generate the ninja build. --script-executable pins the interpreter gn
+    # runs its build scripts (exec_script/action scripts) with: by default gn
+    # looks for one on PATH ("python3", then "python"; Windows ignores the
+    # scripts' shebangs), and a machine without one there fails `gn gen` with
+    #   ERROR Could not find "python3" from dotfile or PATH
+    # build.py itself runs under the interpreter CMake found
+    # (Python3_EXECUTABLE), so hand that exact binary to gn instead of
+    # relying on PATH.
     gn = SKIA / "bin" / ("gn.exe" if os.name == "nt" else "gn")
-    run([gn, "gen", f"../{out}", f"--args={args}"], cwd=SKIA, env=env)
+    run(
+        [
+            gn,
+            "gen",
+            f"../{out}",
+            f"--args={args}",
+            f"--script-executable={sys.executable}",
+        ],
+        cwd=SKIA,
+        env=env,
+    )
 
     # Emit compile_commands.json into the out dir itself, next to the target
     # lists and libraries it describes (one compdb per configured config).
